@@ -470,3 +470,124 @@ async def test_alert_mac_case_insensitive_matching(
     assert (sensor := hass.states.get(entity_id))
     assert sensor.state == STATE_ON
 
+
+@pytest.mark.parametrize("init_integration", ["DS-2CD2146G2-ISU"], indirect=True)
+async def test_oversized_payload_returns_413(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+) -> None:
+    """Test oversized payloads return HTTP 413 instead of 200 OK."""
+    from aiohttp import web
+    from custom_components.hikvision_next.notifications import MAX_EVENT_PAYLOAD_SIZE
+
+    view = EventNotificationsView(hass)
+    mock_request = MagicMock()
+    mock_request.content_length = MAX_EVENT_PAYLOAD_SIZE + 10
+    mock_request.headers = {"Content-Type": "application/xml"}
+    mock_request.remote = TEST_HOST_IP
+
+    with pytest.raises(web.HTTPRequestEntityTooLarge):
+        await view.post(mock_request)
+
+
+@pytest.mark.parametrize("init_integration", ["DS-2CD2146G2-ISU"], indirect=True)
+async def test_concurrent_targets_and_background_snapshot_merge(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+) -> None:
+    """Test vehicle alert does not clobber human sensor and background snapshot preserves reset state."""
+    from custom_components.hikvision_next.notifications import StoredEventImage
+
+    base_id = "binary_sensor.ds_2cd2146g2_isu00000000aawrg00000000_1_fielddetection"
+    human_id = f"{base_id}_human"
+    vehicle_id = f"{base_id}_vehicle"
+
+    view = EventNotificationsView(hass)
+    assert (await view.post(mock_event_notification("fielddetection_human"))).status == HTTPStatus.OK
+    assert (await view.post(mock_event_notification("fielddetection_vehicle"))).status == HTTPStatus.OK
+
+    human_state = hass.states.get(human_id)
+    vehicle_state = hass.states.get(vehicle_id)
+    assert human_state.state == STATE_ON
+    assert vehicle_state.state == STATE_ON
+    assert human_state.attributes["detection_target"] == "human"
+    assert vehicle_state.attributes["detection_target"] == "vehicle"
+
+    # Simulate sensor already reset to OFF before background snapshot finishes
+    from homeassistant.helpers.dispatcher import async_dispatcher_send
+    from custom_components.hikvision_next.const import HIKVISION_SIGNAL_EVENT
+    from custom_components.hikvision_next.isapi import AlertInfo
+    async_dispatcher_send(
+        hass,
+        f"{HIKVISION_SIGNAL_EVENT}_{base_id}",
+        False,
+        {"last_event_received_at": "2026-10-08T10:00:00+00:00"},
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(base_id).state == STATE_OFF
+    stored = StoredEventImage(
+        path="/tmp/test.jpeg",
+        url="/local/test.jpeg",
+        content_type="image/jpeg",
+        size=42,
+        all_paths=["/tmp/test.jpeg"],
+        all_urls=["/local/test.jpeg"],
+    )
+    alert = AlertInfo(channel_id=1, io_port_id=0, event_id="fielddetection", detection_target="human", detection_targets=["human"])
+    view.update_sensor_image(init_integration.runtime_data, alert, stored)
+    updated = hass.states.get(base_id)
+    assert updated.state == STATE_OFF
+    assert updated.attributes[ATTR_LAST_IMAGE_PATH] == "/tmp/test.jpeg"
+    assert updated.attributes["last_event_received_at"] == "2026-10-08T10:00:00+00:00"
+
+
+@pytest.mark.parametrize("init_integration", ["DS-2CD2146G2-ISU"], indirect=True)
+async def test_retention_zero_preserves_legacy_target_file(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+) -> None:
+    """Test retention_days == 0 keeps newly saved legacy target file."""
+    from custom_components.hikvision_next.const import CONF_IMAGE_RETENTION
+    from custom_components.hikvision_next.isapi import AlertInfo
+
+    hass.config_entries.async_update_entry(init_integration, options={CONF_IMAGE_RETENTION: 0})
+    view = EventNotificationsView(hass)
+    alert = AlertInfo(
+        channel_id=1,
+        io_port_id=0,
+        event_id="fielddetection",
+        detection_target="human",
+        detection_targets=["human"],
+    )
+    stored = await view.store_event_images(
+        init_integration.runtime_data,
+        alert,
+        [EventImage(content=b"abc", content_type="image/jpeg", extension="jpeg")],
+    )
+    assert Path(stored.path).exists()
+    www_legacy_target = Path(
+        hass.config.path("www", "hikvision_next", init_integration.entry_id, "channel_1", "fielddetection_human.jpeg")
+    )
+    assert www_legacy_target.exists()
+
+
+@pytest.mark.parametrize("init_integration", ["DS-2CD2146G2-ISU"], indirect=True)
+async def test_lowercase_content_type_and_dns_failure(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+) -> None:
+    """Test lowercase Content-Type header parses cleanly and DNS errors return None."""
+    view = EventNotificationsView(hass)
+    req = MagicMock()
+    req.headers = {"Content-Type": "application/xml; charset=utf-8"}
+    req.remote = TEST_HOST_IP
+
+    async def read():
+        return load_fixture("ISAPI/EventNotificationAlert", "fielddetection_human").encode()
+
+    req.read = read
+    parsed = await view.parse_event_request(req)
+    assert "<EventNotificationAlert" in parsed.xml
+
+    assert await view.async_get_ip("nonexistent.invalid.local.test") is None
+

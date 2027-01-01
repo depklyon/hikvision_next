@@ -14,7 +14,8 @@ from aiohttp import web
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.components.http.auth import async_sign_path
 from homeassistant.core import HomeAssistant
-from homeassistant.util import slugify
+from homeassistant.helpers import device_registry as dr
+from homeassistant.util import dt as dt_util, slugify
 
 from .const import DOMAIN
 from .helpers import get_media_dir, is_global_settings_entry
@@ -26,7 +27,7 @@ _LOGGER = logging.getLogger(__name__)
 # motiondetection_20261006_224500_123456_1.jpeg
 # motiondetection_latest.jpeg
 FILENAME_REGEX = re.compile(
-    r"^(?P<event>[a-zA-Z0-9]+)(?:_(?P<target>human|vehicle|movement))?_(?P<date>\d{8})_(?P<time>\d{6})(?:_\d+)?(?:_\d+)?\.(?P<ext>jpeg|jpg|png|webp)$"
+    r"^(?P<event>[a-zA-Z0-9]+)(?:_(?P<target>human|vehicle|movement))?_(?P<date>\d{8})_(?P<time>\d{6})(?:_(?P<micro>\d{6}))?(?:_(?P<seq>\d+))?\.(?P<ext>jpeg|jpg|png|webp)$"
 )
 
 
@@ -52,6 +53,8 @@ class HikvisionEventsView(HomeAssistantView):
         except (ValueError, TypeError):
             limit = 150
 
+        cameras_map, device_camera_names = self._collect_cameras()
+
         events, cameras = await self.hass.async_add_executor_job(
             self._scan_events_and_cameras,
             filter_camera,
@@ -59,6 +62,8 @@ class HikvisionEventsView(HomeAssistantView):
             filter_event,
             filter_device,
             limit,
+            cameras_map,
+            device_camera_names,
         )
 
         for event in events:
@@ -94,18 +99,8 @@ class HikvisionEventsView(HomeAssistantView):
         )
         return events
 
-    def _scan_events_and_cameras(
-        self,
-        filter_camera: str | None,
-        filter_target: str | None,
-        filter_event: str | None,
-        filter_device: str | None,
-        limit: int,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Scan media directories for event images and gather all configured cameras."""
-        base_media = get_media_dir(self.hass)
-        hikvision_dir = base_media / DOMAIN
-
+    def _collect_cameras(self) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+        """Collect all configured cameras on the event loop (safe for HA registries)."""
         cameras_map: dict[str, dict[str, Any]] = {}
         device_camera_names: dict[str, str] = {}
 
@@ -153,11 +148,21 @@ class HikvisionEventsView(HomeAssistantView):
                     "label": label,
                 }
 
-        # 2. Discover from device registry
+        # 2. Discover standalone devices from device registry (skip NVR child cameras with via_device_id)
         try:
-            from homeassistant.helpers import device_registry as dr
             dev_reg = dr.async_get(self.hass)
             for d in dev_reg.devices.values():
+                if d.via_device_id is not None:
+                    continue
+                if d.config_entries:
+                    has_active = False
+                    for eid in d.config_entries:
+                        entry = self.hass.config_entries.async_get_entry(eid)
+                        if entry and entry.domain == DOMAIN and not entry.disabled_by and not is_global_settings_entry(entry):
+                            has_active = True
+                            break
+                    if not has_active:
+                        continue
                 for domain, identifier in d.identifiers:
                     if domain == DOMAIN:
                         serial = slugify(identifier.lower())
@@ -176,6 +181,25 @@ class HikvisionEventsView(HomeAssistantView):
                             }
         except Exception as err:
             _LOGGER.debug("Could not read device registry: %s", err)
+
+        return cameras_map, device_camera_names
+
+    def _scan_events_and_cameras(
+        self,
+        filter_camera: str | None,
+        filter_target: str | None,
+        filter_event: str | None,
+        filter_device: str | None,
+        limit: int,
+        cameras_map: dict[str, dict[str, Any]] | None = None,
+        device_camera_names: dict[str, str] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Scan media directories for event images and gather all configured cameras."""
+        base_media = get_media_dir(self.hass)
+        hikvision_dir = base_media / DOMAIN
+
+        if cameras_map is None or device_camera_names is None:
+            cameras_map, device_camera_names = self._collect_cameras()
 
         events: list[dict[str, Any]] = []
 
@@ -244,15 +268,20 @@ class HikvisionEventsView(HomeAssistantView):
                 target = match.group("target") or "movement"
                 date_str = match.group("date")
                 time_str = match.group("time")
+                micro = int(match.group("micro") or 0)
                 try:
-                    dt = datetime.strptime(f"{date_str}_{time_str}", "%Y%m%d_%H%M%S").replace(tzinfo=timezone.utc)
+                    dt = datetime.strptime(f"{date_str}_{time_str}", "%Y%m%d_%H%M%S").replace(
+                        microsecond=micro, tzinfo=timezone.utc
+                    )
                     ts_iso = dt.isoformat()
-                    formatted_time = dt.strftime("%H:%M:%S")
-                    formatted_date = dt.strftime("%Y-%m-%d")
+                    local_dt = dt_util.as_local(dt)
+                    formatted_time = local_dt.strftime("%H:%M:%S")
+                    formatted_date = local_dt.strftime("%Y-%m-%d")
                 except ValueError:
                     ts_iso = mtime_dt.isoformat()
-                    formatted_time = mtime_dt.strftime("%H:%M:%S")
-                    formatted_date = mtime_dt.strftime("%Y-%m-%d")
+                    local_dt = dt_util.as_local(mtime_dt)
+                    formatted_time = local_dt.strftime("%H:%M:%S")
+                    formatted_date = local_dt.strftime("%Y-%m-%d")
             else:
                 # Fallback for non-standard filenames
                 parts_name = img_path.stem.split("_")
@@ -262,8 +291,9 @@ class HikvisionEventsView(HomeAssistantView):
                 else:
                     target = "movement"
                 ts_iso = mtime_dt.isoformat()
-                formatted_time = mtime_dt.strftime("%H:%M:%S")
-                formatted_date = mtime_dt.strftime("%Y-%m-%d")
+                local_dt = dt_util.as_local(mtime_dt)
+                formatted_time = local_dt.strftime("%H:%M:%S")
+                formatted_date = local_dt.strftime("%Y-%m-%d")
 
             if filter_target and filter_target != "all" and target != filter_target:
                 continue
@@ -302,8 +332,8 @@ class HikvisionEventsView(HomeAssistantView):
                 }
             )
 
-        # Sort descending by timestamp
-        events.sort(key=lambda e: e["timestamp"], reverse=True)
+        # Sort descending by timestamp, tie-breaking deterministically by filename
+        events.sort(key=lambda e: (e["timestamp"], e["filename"]), reverse=True)
         return events[:limit], list(cameras_map.values())
 
 
@@ -335,26 +365,34 @@ class HikvisionImageView(HomeAssistantView):
         ):
             raise web.HTTPBadRequest(text="Invalid path parameters")
 
-        base_media = get_media_dir(self.hass)
-        hikvision_dir = (base_media / DOMAIN).resolve()
+        def resolve_image() -> Path | None:
+            base_media = get_media_dir(self.hass)
+            hikvision_dir = (base_media / DOMAIN).resolve()
 
-        # 1. Check isolated directory: hikvision_next/<device_serial>/channel_<id>/<filename>
-        candidate = (hikvision_dir / device_serial / f"channel_{channel_id}" / filename).resolve()
-        if not candidate.is_relative_to(hikvision_dir):
-            raise web.HTTPBadRequest(text="Invalid path")
+            # 1. Check isolated directory: hikvision_next/<device_serial>/channel_<id>/<filename>
+            candidate = (hikvision_dir / device_serial / f"channel_{channel_id}" / filename).resolve()
+            if not candidate.is_relative_to(hikvision_dir):
+                raise web.HTTPBadRequest(text="Invalid path")
 
-        if candidate.exists() and candidate.is_file():
-            return web.FileResponse(candidate, headers={"Cache-Control": "public, max-age=86400"})
+            if candidate.exists() and candidate.is_file():
+                return candidate
 
-        # 2. Check legacy flat directory: hikvision_next/channel_<id>/<filename>
-        legacy_candidate = (hikvision_dir / f"channel_{channel_id}" / filename).resolve()
-        if legacy_candidate.is_relative_to(hikvision_dir) and legacy_candidate.exists() and legacy_candidate.is_file():
-            return web.FileResponse(legacy_candidate, headers={"Cache-Control": "public, max-age=86400"})
+            # 2. Check legacy flat directory: hikvision_next/channel_<id>/<filename>
+            legacy_candidate = (hikvision_dir / f"channel_{channel_id}" / filename).resolve()
+            if legacy_candidate.is_relative_to(hikvision_dir) and legacy_candidate.exists() and legacy_candidate.is_file():
+                return legacy_candidate
 
-        # 3. Fallback search: any camera folder for this channel and filename
-        for matched in hikvision_dir.glob(f"*/channel_{channel_id}/{filename}"):
-            if matched.resolve().is_relative_to(hikvision_dir) and matched.is_file():
-                return web.FileResponse(matched, headers={"Cache-Control": "public, max-age=86400"})
+            # 3. Fallback search: any camera folder for this channel and filename
+            for matched in hikvision_dir.glob(f"*/channel_{channel_id}/{filename}"):
+                resolved = matched.resolve()
+                if resolved.is_relative_to(hikvision_dir) and resolved.is_file():
+                    return resolved
+
+            return None
+
+        resolved_path = await self.hass.async_add_executor_job(resolve_image)
+        if resolved_path is not None:
+            return web.FileResponse(resolved_path, headers={"Cache-Control": "public, max-age=86400"})
 
         raise web.HTTPNotFound(text="Image not found")
 
@@ -388,18 +426,51 @@ class HikvisionDeleteEventView(HomeAssistantView):
         ):
             raise web.HTTPBadRequest(text="Invalid path parameters")
 
-        base_media = get_media_dir(self.hass)
-        hikvision_dir = (base_media / DOMAIN).resolve()
-        candidate = (hikvision_dir / device_serial / f"channel_{channel_id}" / filename).resolve()
+        def delete_files() -> tuple[bool, str | None]:
+            base_media = get_media_dir(self.hass)
+            hikvision_dir = (base_media / DOMAIN).resolve()
+            candidate = (hikvision_dir / device_serial / f"channel_{channel_id}" / filename).resolve()
 
-        if not candidate.is_relative_to(hikvision_dir):
-            raise web.HTTPBadRequest(text="Invalid path")
+            if not candidate.is_relative_to(hikvision_dir):
+                raise web.HTTPBadRequest(text="Invalid path")
 
-        if candidate.exists() and candidate.is_file():
+            target_path: Path | None = None
+            if candidate.exists() and candidate.is_file():
+                target_path = candidate
+            else:
+                legacy_candidate = (hikvision_dir / f"channel_{channel_id}" / filename).resolve()
+                if (
+                    legacy_candidate.is_relative_to(hikvision_dir)
+                    and legacy_candidate.exists()
+                    and legacy_candidate.is_file()
+                ):
+                    target_path = legacy_candidate
+
+            if target_path is None:
+                return False, None
+
             try:
-                candidate.unlink(missing_ok=True)
-                return self.json({"success": True})
+                target_path.unlink(missing_ok=True)
             except OSError as err:
-                return self.json({"success": False, "error": str(err)}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
+                return False, str(err)
+
+            # Remove matching timestamped duplicate from www/hikvision_next so it isn't left public
+            www_root = Path(self.hass.config.path("www", DOMAIN)).resolve()
+            if www_root.exists():
+                for dup in www_root.glob(f"*/channel_{channel_id}/{filename}"):
+                    resolved_dup = dup.resolve()
+                    if resolved_dup.is_relative_to(www_root) and resolved_dup.is_file():
+                        try:
+                            resolved_dup.unlink(missing_ok=True)
+                        except OSError as err:
+                            _LOGGER.debug("Could not delete www duplicate %s: %s", resolved_dup, err)
+
+            return True, None
+
+        deleted, error = await self.hass.async_add_executor_job(delete_files)
+        if error:
+            return self.json({"success": False, "error": error}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
+        if deleted:
+            return self.json({"success": True})
 
         raise web.HTTPNotFound(text="Image not found")

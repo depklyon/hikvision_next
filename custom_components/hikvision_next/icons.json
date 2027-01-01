@@ -50,6 +50,9 @@
       },
       "io": {
         "default": "mdi:eye-outline"
+      },
+      "pir": {
+        "default": "mdi:motion-sensor"
       }
     }
   },

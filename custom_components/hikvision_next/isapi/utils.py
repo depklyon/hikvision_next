@@ -50,7 +50,10 @@ def deep_get(dictionary: dict, path: str, default: Any = None) -> Any:
         path.split("."),
         dictionary,
     )
-    if default == [] and not isinstance(result, list):
-        return [result]
+    if default == []:
+        if result is None:
+            return []
+        if not isinstance(result, list):
+            return [result]
 
     return result

@@ -49,6 +49,11 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Set up the Hikvision component."""
 
     setup_services(hass)
+    if hass.http:
+        hass.http.register_view(EventNotificationsView(hass))
+        hass.http.register_view(HikvisionEventsView(hass))
+        hass.http.register_view(HikvisionImageView(hass))
+        hass.http.register_view(HikvisionDeleteEventView(hass))
     await _async_setup_frontend(hass)
     await async_ensure_global_settings_entry(hass)
 
@@ -97,6 +102,13 @@ async def async_ensure_global_settings_entry(hass: HomeAssistant) -> None:
 
 def should_show_sidebar_panel(hass: HomeAssistant) -> bool:
     """Check if global settings entry has sidebar panel enabled."""
+    active_device_entries = [
+        entry
+        for entry in hass.config_entries.async_entries(DOMAIN)
+        if not entry.disabled_by and not is_global_settings_entry(entry)
+    ]
+    if not active_device_entries:
+        return False
     global_entry = get_global_settings_entry(hass)
     if global_entry:
         return bool(global_entry.options.get(CONF_SHOW_SIDEBAR_PANEL, DEFAULT_SHOW_SIDEBAR_PANEL))
@@ -175,13 +187,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: HikvisionConfigEntry) ->
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     device.pending_initialization = False
-
-    # Only initialise view once if multiple instances of integration
-    if get_first_instance_unique_id(hass) == entry.unique_id:
-        hass.http.register_view(EventNotificationsView(hass))
-        hass.http.register_view(HikvisionEventsView(hass))
-        hass.http.register_view(HikvisionImageView(hass))
-        hass.http.register_view(HikvisionDeleteEventView(hass))
 
     refresh_disabled_entities_in_registry(hass, device)
 
@@ -296,26 +301,56 @@ async def async_migrate_entry(hass: HomeAssistant, config_entry: ConfigEntry) ->
 
 
 def refresh_disabled_entities_in_registry(hass: HomeAssistant, device: HikvisionDevice) -> None:
-    """Set disable state according to Notify Surveillance Center flag."""
+    """Set disable state according to Notify Surveillance Center flag without overriding user overrides."""
 
-    def update_entity(event, platform: Platform) -> None:
-        entity_id = f"{platform}.{event.unique_id}"
+    def sync_entity(entity_id: str, platform: Platform, unique_id: str, should_disable: bool) -> None:
         entity = entity_registry.async_get(entity_id)
         if not entity:
-            if reg_entity_id := entity_registry.async_get_entity_id(platform, DOMAIN, entity_id):
+            if reg_entity_id := entity_registry.async_get_entity_id(platform, DOMAIN, unique_id):
                 entity = entity_registry.async_get(reg_entity_id)
         if not entity:
             return
-        if entity.disabled != event.disabled:
-            disabled_by = er.RegistryEntryDisabler.INTEGRATION if event.disabled else None
-            entity_registry.async_update_entity(entity.entity_id, disabled_by=disabled_by)
+        if should_disable and entity.disabled_by is None:
+            entity_registry.async_update_entity(
+                entity.entity_id, disabled_by=er.RegistryEntryDisabler.INTEGRATION
+            )
+        elif not should_disable and entity.disabled_by == er.RegistryEntryDisabler.INTEGRATION:
+            entity_registry.async_update_entity(entity.entity_id, disabled_by=None)
 
     entity_registry = er.async_get(hass)
+    targetable_events = (
+        "motiondetection",
+        "fielddetection",
+        "linedetection",
+        "regionentrance",
+        "regionexiting",
+    )
+    serial_slug = slugify(device.device_info.serial_no.lower()) if device.device_info.serial_no else ""
+
     for camera in device.cameras:
         for event in camera.events_info:
-            update_entity(event, Platform.SWITCH)
-            update_entity(event, Platform.BINARY_SENSOR)
+            sw_id = f"switch.{event.unique_id}"
+            bs_id = f"binary_sensor.{event.unique_id}"
+            sync_entity(sw_id, Platform.SWITCH, sw_id, event.disabled)
+            sync_entity(bs_id, Platform.BINARY_SENSOR, bs_id, event.disabled)
+
+            if event.id in targetable_events:
+                for target in ("human", "vehicle"):
+                    target_bs_id = f"binary_sensor.{event.unique_id}_{target}"
+                    sync_entity(target_bs_id, Platform.BINARY_SENSOR, target_bs_id, event.disabled)
+                if event.id == "motiondetection":
+                    move_bs_id = f"binary_sensor.{event.unique_id}_movement"
+                    sync_entity(move_bs_id, Platform.BINARY_SENSOR, move_bs_id, event.disabled)
+
+            img_uid = slugify(f"{serial_slug}_{camera.id}_{event.id}_last_image")
+            sync_entity(f"image.{img_uid}", Platform.IMAGE, img_uid, event.disabled)
+            if event.id in targetable_events:
+                for target in ("human", "vehicle"):
+                    t_img_uid = slugify(f"{serial_slug}_{camera.id}_{event.id}_{target}_last_image")
+                    sync_entity(f"image.{t_img_uid}", Platform.IMAGE, t_img_uid, event.disabled)
 
     for event in device.events_info:
-        update_entity(event, Platform.SWITCH)
-        update_entity(event, Platform.BINARY_SENSOR)
+        sw_id = f"switch.{event.unique_id}"
+        bs_id = f"binary_sensor.{event.unique_id}"
+        sync_entity(sw_id, Platform.SWITCH, sw_id, event.disabled)
+        sync_entity(bs_id, Platform.BINARY_SENSOR, bs_id, event.disabled)

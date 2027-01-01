@@ -188,3 +188,49 @@ async def test_async_setup_entry_nvr_outside_network(hass: HomeAssistant, init_i
     await hass.async_block_till_done()
 
     assert not hass.data.get(DOMAIN)
+
+
+async def test_views_registered_in_async_setup(hass: HomeAssistant) -> None:
+    """Test HTTP views are registered during async_setup even before any entry loads."""
+    from unittest.mock import MagicMock
+    from custom_components.hikvision_next import async_setup
+
+    hass.http = MagicMock()
+    assert await async_setup(hass, {}) is True
+    assert hass.http.register_view.call_count == 4
+
+
+@pytest.mark.parametrize("init_integration", ["DS-2CD2146G2-ISU"], indirect=True)
+async def test_sidebar_panel_hidden_when_no_active_devices(
+    hass: HomeAssistant, init_integration: MockConfigEntry
+) -> None:
+    """Test sidebar panel returns False when no active device entries remain."""
+    from custom_components.hikvision_next import should_show_sidebar_panel
+
+    assert should_show_sidebar_panel(hass) is True
+    await hass.config_entries.async_remove(init_integration.entry_id)
+    await hass.async_block_till_done()
+    assert should_show_sidebar_panel(hass) is False
+
+
+@pytest.mark.parametrize("init_integration", ["DS-2CD2146G2-ISU"], indirect=True)
+async def test_refresh_disabled_entities_respects_user_override(
+    hass: HomeAssistant, init_integration: MockConfigEntry
+) -> None:
+    """Test refresh_disabled_entities_in_registry never overrides USER-disabled entities."""
+    from homeassistant.helpers import entity_registry as er
+    from custom_components.hikvision_next import refresh_disabled_entities_in_registry
+
+    device = init_integration.runtime_data
+    event = next(e for cam in device.cameras for e in cam.events_info if e.id == "fielddetection")
+    entity_registry = er.async_get(hass)
+    entity_id = f"binary_sensor.{event.unique_id}"
+
+    # User explicitly disables entity
+    entity_registry.async_update_entity(entity_id, disabled_by=er.RegistryEntryDisabler.USER)
+    event.disabled = False
+    refresh_disabled_entities_in_registry(hass, device)
+
+    entry = entity_registry.async_get(entity_id)
+    assert entry is not None
+    assert entry.disabled_by == er.RegistryEntryDisabler.USER

@@ -18,6 +18,7 @@ from requests_toolbelt.multipart import MultipartDecoder
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.const import CONTENT_TYPE_TEXT_PLAIN, STATE_ON, Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.entity_registry import async_get
 from homeassistant.util import dt as dt_util, slugify
@@ -105,7 +106,6 @@ class EventNotificationsView(HomeAssistantView):
         self.requires_auth = False
         self.url = ALARM_SERVER_PATH
         self.name = DOMAIN
-        self.device: HikvisionDevice
         self.hass = hass
 
     async def post(self, request: web.Request):
@@ -117,8 +117,7 @@ class EventNotificationsView(HomeAssistantView):
             event_request = await self.parse_event_request(request)
             _LOGGER.debug("alert info: %s", event_request.xml)
             alert = ISAPIClient.parse_event_notification(event_request.xml)
-            device = self.get_isapi_device(request.remote, alert)
-            self.device = device
+            device = await self.async_get_isapi_device(request.remote, alert)
             self.update_alert_channel(alert, device)
             should_capture = self.should_capture_images(device, alert)
             stored_image = (
@@ -129,6 +128,8 @@ class EventNotificationsView(HomeAssistantView):
             self.trigger_sensor(device, alert, stored_image)
             if not event_request.images and alert.event_state == "active" and should_capture:
                 self.schedule_event_snapshot(device, alert)
+        except web.HTTPException:
+            raise
         except Exception as ex:  # pylint: disable=broad-except
             _LOGGER.warning("Cannot process incoming event %s", ex)
 
@@ -150,7 +151,7 @@ class EventNotificationsView(HomeAssistantView):
                 return bool(capture_movement)
         return True
 
-    def get_isapi_device(self, device_ip, alert: AlertInfo) -> HikvisionDevice:
+    async def async_get_isapi_device(self, device_ip, alert: AlertInfo) -> HikvisionDevice:
         """Get integration instance for device sending alert."""
         integration_entries = [
             item
@@ -191,7 +192,7 @@ class EventNotificationsView(HomeAssistantView):
         # 3. Search device by IP address (matching request.remote or alert payload IP against device host)
         for item in integration_entries:
             url = item.runtime_data.host
-            configured_ip = self.get_ip(urlparse(url).hostname)
+            configured_ip = await self.async_get_ip(urlparse(url).hostname)
             if configured_ip and (configured_ip == device_ip or (alert.ip_address and configured_ip == alert.ip_address)):
                 return item.runtime_data
 
@@ -203,17 +204,39 @@ class EventNotificationsView(HomeAssistantView):
             f"Cannot find ISAPI instance for device {device_ip} (alert MAC: {alert.mac}, Serial: {alert.device_serial_no}) in {instance_identifiers}"
         )
 
-    def get_ip(self, ip_string: str) -> str:
-        """Return an IP if either hostname or IP is provided."""
-
+    async def async_get_ip(self, ip_string: str | None) -> str | None:
+        """Return an IP if either hostname or IP is provided without blocking the event loop."""
+        if not ip_string:
+            return None
         try:
             ipaddress.ip_address(ip_string)
             return ip_string
         except ValueError:
-            resolved_hostname = socket.gethostbyname(ip_string)
-            _LOGGER.debug("Resolve host %s resolves to IP %s", ip_string, resolved_hostname)
+            try:
+                resolved_hostname = await self.hass.async_add_executor_job(
+                    socket.gethostbyname, ip_string
+                )
+                _LOGGER.debug("Resolve host %s resolves to IP %s", ip_string, resolved_hostname)
+                return resolved_hostname
+            except (OSError, TypeError) as ex:
+                _LOGGER.debug("Could not resolve host %s: %s", ip_string, ex)
+                return None
 
-            return resolved_hostname
+    def get_ip(self, ip_string: str) -> str | None:
+        """Return an IP if either hostname or IP is provided."""
+        if not ip_string:
+            return None
+        try:
+            ipaddress.ip_address(ip_string)
+            return ip_string
+        except ValueError:
+            try:
+                resolved_hostname = socket.gethostbyname(ip_string)
+                _LOGGER.debug("Resolve host %s resolves to IP %s", ip_string, resolved_hostname)
+                return resolved_hostname
+            except (OSError, TypeError) as ex:
+                _LOGGER.debug("Could not resolve host %s: %s", ip_string, ex)
+                return None
 
     async def parse_event_request(self, request: web.Request) -> EventRequestContent:
         """Extract XML content from multipart request or from simple request."""
@@ -235,12 +258,13 @@ class EventNotificationsView(HomeAssistantView):
             )
 
         content_type_header = request.headers.get(CONTENT_TYPE, "").strip()
+        media_type = content_type_header.split(";", 1)[0].strip().lower()
 
         _LOGGER.debug("request headers: %s", request.headers)
         xml = None
         images: list[EventImage] = []
-        if content_type_header in CONTENT_TYPE_XML:
-            xml = data.decode("utf-8")
+        if media_type in ("application/xml", "text/xml"):
+            xml = data.decode("utf-8", errors="replace")
         else:
             # "multipart/form-data; boundary=boundary"
             decoder = MultipartDecoder(data, content_type_header)
@@ -248,12 +272,13 @@ class EventNotificationsView(HomeAssistantView):
                 headers = {}
                 for key, value in part.headers.items():
                     assert isinstance(key, bytes)
-                    headers[key.decode("ascii")] = value.decode("ascii")
+                    headers[key.decode("ascii", errors="ignore").lower()] = value.decode("ascii", errors="ignore")
                 _LOGGER.debug("part headers: %s", headers)
-                if headers.get(CONTENT_TYPE) in CONTENT_TYPE_XML:
+                part_content_type = headers.get("content-type", "")
+                part_media_type = part_content_type.split(";", 1)[0].strip().lower()
+                if part_media_type in ("application/xml", "text/xml"):
                     xml = part.text
-                part_content_type = headers.get(CONTENT_TYPE, "")
-                if part_content_type.lower().startswith(CONTENT_TYPE_IMAGE_PREFIX):
+                if part_media_type.startswith(CONTENT_TYPE_IMAGE_PREFIX):
                     _LOGGER.debug("image found")
                     images.append(
                         EventImage(
@@ -326,28 +351,39 @@ class EventNotificationsView(HomeAssistantView):
 
         def write_images() -> StoredEventImage:
             channel_id = alert.channel_id or 0
-            retention_days = int(
-                device.entry.options.get(CONF_IMAGE_RETENTION, DEFAULT_IMAGE_RETENTION_DAYS)
+            retention_days = (
+                int(device.entry.options.get(CONF_IMAGE_RETENTION, DEFAULT_IMAGE_RETENTION_DAYS))
+                if device.entry
+                else DEFAULT_IMAGE_RETENTION_DAYS
             )
+            entry_id = device.entry.entry_id if device.entry else "default"
 
             # Store in isolated camera media folder
             media_dir = get_camera_media_dir(self.hass, device, channel_id)
             media_dir.mkdir(parents=True, exist_ok=True)
 
             # Backward-compatible www folder
-            www_relative_dir = Path(DOMAIN, device.entry.entry_id, f"channel_{channel_id}")
+            www_relative_dir = Path(DOMAIN, entry_id, f"channel_{channel_id}")
             www_dir = Path(self.hass.config.path("www")) / www_relative_dir
             www_dir.mkdir(parents=True, exist_ok=True)
 
             now = dt_util.utcnow()
             timestamp_str = now.strftime("%Y%m%d_%H%M%S_%f")
-            raw_target = alert.detection_target or (alert.detection_targets[0] if alert.detection_targets else None)
-            target_label = slugify(str(raw_target)) if raw_target else None
+            raw_targets = alert.detection_targets or (
+                [alert.detection_target] if alert.detection_target else []
+            )
+            all_targets: list[str] = []
+            for t in raw_targets:
+                slug_t = slugify(str(t))
+                if slug_t and slug_t not in all_targets:
+                    all_targets.append(slug_t)
+            target_label = all_targets[0] if all_targets else None
             target_suffix = f"_{target_label}" if target_label else ""
             safe_event_id = slugify(str(alert.event_id))
 
             saved_paths: list[str] = []
             saved_urls: list[str] = []
+            protected_paths: set[str] = set()
             primary_path: str = ""
             primary_url: str = ""
             primary_content_type = images[0].content_type
@@ -362,42 +398,48 @@ class EventNotificationsView(HomeAssistantView):
                 www_path = www_dir / filename
 
                 # Write to media
-                tmp_media = media_path.with_suffix(f".tmp.{img.extension}")
+                tmp_media = media_path.with_suffix(f".tmp.{safe_ext}")
                 tmp_media.write_bytes(img.content)
                 tmp_media.replace(media_path)
 
                 # Write to www for backward compatibility
-                tmp_www = www_path.with_suffix(f".tmp.{img.extension}")
+                tmp_www = www_path.with_suffix(f".tmp.{safe_ext}")
                 tmp_www.write_bytes(img.content)
                 tmp_www.replace(www_path)
 
+                protected_paths.add(str(media_path))
+                protected_paths.add(str(www_path))
+
                 # Update fixed latest files
                 if idx == 0:
-                    latest_media = media_dir / f"{alert.event_id}_latest.{img.extension}"
-                    tmp_latest = latest_media.with_suffix(f".tmp.{img.extension}")
+                    latest_media = media_dir / f"{safe_event_id}_latest.{safe_ext}"
+                    tmp_latest = latest_media.with_suffix(f".tmp.{safe_ext}")
                     tmp_latest.write_bytes(img.content)
                     tmp_latest.replace(latest_media)
+                    protected_paths.add(str(latest_media))
 
-                    if target_label:
-                        target_latest_media = media_dir / f"{alert.event_id}_{target_label}_latest.{img.extension}"
-                        tmp_target = target_latest_media.with_suffix(f".tmp.{img.extension}")
-                        tmp_target.write_bytes(img.content)
-                        tmp_target.replace(target_latest_media)
-
-                    # Update legacy {event}.jpeg in www
-                    legacy_www = www_dir / f"{alert.event_id}.{img.extension}"
-                    tmp_legacy = legacy_www.with_suffix(f".tmp.{img.extension}")
+                    # Update legacy {event}.{ext} in www
+                    legacy_www = www_dir / f"{safe_event_id}.{safe_ext}"
+                    tmp_legacy = legacy_www.with_suffix(f".tmp.{safe_ext}")
                     tmp_legacy.write_bytes(img.content)
                     tmp_legacy.replace(legacy_www)
+                    protected_paths.add(str(legacy_www))
 
-                    if target_label:
-                        legacy_target_www = www_dir / f"{alert.event_id}_{target_label}.{img.extension}"
-                        tmp_legacy_target = legacy_target_www.with_suffix(f".tmp.{img.extension}")
+                    for t_label in all_targets:
+                        target_latest_media = media_dir / f"{safe_event_id}_{t_label}_latest.{safe_ext}"
+                        tmp_target = target_latest_media.with_suffix(f".tmp.{safe_ext}")
+                        tmp_target.write_bytes(img.content)
+                        tmp_target.replace(target_latest_media)
+                        protected_paths.add(str(target_latest_media))
+
+                        legacy_target_www = www_dir / f"{safe_event_id}_{t_label}.{safe_ext}"
+                        tmp_legacy_target = legacy_target_www.with_suffix(f".tmp.{safe_ext}")
                         tmp_legacy_target.write_bytes(img.content)
                         tmp_legacy_target.replace(legacy_target_www)
+                        protected_paths.add(str(legacy_target_www))
 
                     primary_path = str(media_path)
-                    primary_url = f"/local/{www_relative_dir.as_posix()}/{alert.event_id}.{img.extension}"
+                    primary_url = f"/local/{www_relative_dir.as_posix()}/{safe_event_id}.{safe_ext}"
 
                 saved_paths.append(str(media_path))
                 saved_urls.append(f"/local/{www_relative_dir.as_posix()}/{filename}")
@@ -408,14 +450,13 @@ class EventNotificationsView(HomeAssistantView):
             )
 
             for target_dir in (media_dir, www_dir):
-                pattern = f"{alert.event_id}_*.*"
+                pattern = f"{safe_event_id}_*.*"
                 for p in target_dir.glob(pattern):
-                    if p.name.endswith(".tmp") or "_latest." in p.name:
+                    if p.name.endswith(".tmp") or ".tmp." in p.name or "_latest." in p.name:
                         continue
                     try:
                         if retention_days == 0 or p.stat().st_mtime < cutoff_timestamp:
-                            # Keep only the ones just saved if retention is 0
-                            if str(p) not in saved_paths and str(p) not in [str(www_dir / Path(sp).name) for sp in saved_paths]:
+                            if str(p) not in protected_paths:
                                 p.unlink(missing_ok=True)
                     except OSError:
                         pass
@@ -444,8 +485,7 @@ class EventNotificationsView(HomeAssistantView):
     def update_alert_channel(self, alert: AlertInfo, device: HikvisionDevice | None = None) -> AlertInfo:
         """Fix channel id for NVR/DVR alert."""
 
-        device = device or self.device
-        if alert.channel_id > 32:
+        if device and alert.channel_id > 32:
             try:
                 alert.channel_id = [
                     camera.id
@@ -459,6 +499,7 @@ class EventNotificationsView(HomeAssistantView):
                 alert.channel_id = device.cameras[0].id
             else:
                 alert.channel_id = 1
+        return alert
 
     def trigger_sensor(
         self,
@@ -487,20 +528,20 @@ class EventNotificationsView(HomeAssistantView):
             attributes[ATTR_LAST_IMAGE_URL] = stored_image.url
             attributes[ATTR_LAST_IMAGE_CONTENT_TYPE] = stored_image.content_type
             attributes[ATTR_LAST_IMAGE_SIZE] = stored_image.size
-            attributes[ATTR_IMAGE_HISTORY] = stored_image.all_urls
+            attributes[ATTR_IMAGE_HISTORY] = list(stored_image.all_urls)
 
         if alert.detection_targets:
-            attributes[ATTR_DETECTION_TARGETS] = alert.detection_targets
+            attributes[ATTR_DETECTION_TARGETS] = list(alert.detection_targets)
         if alert.detection_target:
             attributes["detection_target"] = alert.detection_target
             attributes["region_id"] = alert.region_id
 
-        # Dispatch state signal to primary sensor entity
+        # Dispatch state signal to primary sensor entity (isolated copy)
         async_dispatcher_send(
             self.hass,
             f"{HIKVISION_SIGNAL_EVENT}_{unique_id}",
             is_active,
-            attributes,
+            dict(attributes),
         )
 
         # Trigger target-specific sensors (human / vehicle / movement)
@@ -510,24 +551,36 @@ class EventNotificationsView(HomeAssistantView):
             or (alert.detection_targets[0] if alert.detection_targets else None)
             or (TARGET_MOVEMENT if not is_targeted else None)
         )
+        target_attributes = dict(attributes)
         if target_name:
-            attributes[ATTR_TARGET] = target_name
+            target_attributes[ATTR_TARGET] = target_name
 
         for target in ("human", "vehicle", "movement"):
             target_unique_id = f"{unique_id}_{target}"
             if target == "movement":
-                target_active = is_active and not is_targeted
+                matches = not is_targeted
             else:
-                target_active = is_active and (
+                matches = (
                     target in alert.detection_targets
-                    or (alert.detection_target and target == alert.detection_target)
+                    or bool(alert.detection_target and target == alert.detection_target)
                 )
-            async_dispatcher_send(
-                self.hass,
-                f"{HIKVISION_SIGNAL_EVENT}_{target_unique_id}",
-                target_active,
-                attributes,
-            )
+
+            if is_active:
+                # Only update matching target sensors so concurrent targets aren't clobbered
+                if matches:
+                    async_dispatcher_send(
+                        self.hass,
+                        f"{HIKVISION_SIGNAL_EVENT}_{target_unique_id}",
+                        True,
+                        dict(target_attributes),
+                    )
+            else:
+                async_dispatcher_send(
+                    self.hass,
+                    f"{HIKVISION_SIGNAL_EVENT}_{target_unique_id}",
+                    False,
+                    dict(target_attributes),
+                )
 
         # Fire Home Assistant bus event
         self.fire_hass_event(device, alert, stored_image)
@@ -540,7 +593,7 @@ class EventNotificationsView(HomeAssistantView):
         alert: AlertInfo,
         stored_image: StoredEventImage,
     ) -> None:
-        """Update sensor image attributes after a fallback snapshot is saved."""
+        """Update sensor image attributes after a fallback snapshot is saved without altering state/timer."""
 
         serial_no = device.device_info.serial_no.lower()
         device_id_param = f"_{alert.channel_id}" if alert.channel_id != 0 and alert.event_id != EVENT_IO else ""
@@ -552,15 +605,34 @@ class EventNotificationsView(HomeAssistantView):
             ATTR_LAST_IMAGE_URL: stored_image.url,
             ATTR_LAST_IMAGE_CONTENT_TYPE: stored_image.content_type,
             ATTR_LAST_IMAGE_SIZE: stored_image.size,
-            ATTR_IMAGE_HISTORY: stored_image.all_urls,
+            ATTR_IMAGE_HISTORY: list(stored_image.all_urls),
         }
 
         async_dispatcher_send(
             self.hass,
             f"{HIKVISION_SIGNAL_EVENT}_{unique_id}",
-            True,
-            attributes,
+            None,
+            dict(attributes),
         )
+
+        is_targeted = bool(alert.detection_targets or alert.detection_target)
+        for target in ("human", "vehicle", "movement"):
+            matches = (
+                not is_targeted
+                if target == "movement"
+                else (
+                    target in alert.detection_targets
+                    or bool(alert.detection_target and target == alert.detection_target)
+                )
+            )
+            if matches:
+                async_dispatcher_send(
+                    self.hass,
+                    f"{HIKVISION_SIGNAL_EVENT}_{unique_id}_{target}",
+                    None,
+                    dict(attributes),
+                )
+
         self.fire_image_updated_event(device, alert, stored_image)
 
     def fire_hass_event(
@@ -570,11 +642,17 @@ class EventNotificationsView(HomeAssistantView):
         stored_image: StoredEventImage | None = None,
     ):
         """Fire HASS event."""
-        camera_name = ""
-        if camera := device.get_camera_by_id(alert.channel_id):
-            camera_name = camera.name
+        camera = device.get_camera_by_id(alert.channel_id)
+        camera_name = camera.name if camera else ""
+
+        device_registry = dr.async_get(self.hass)
+        target_serial = camera.serial_no if camera else device.device_info.serial_no
+        target_device = device_registry.async_get_device(identifiers={(DOMAIN, target_serial)})
+        target_device_id = target_device.id if target_device else device.device_id
 
         message = {
+            "device_id": target_device_id,
+            "device_serial": device.device_info.serial_no,
             "channel_id": alert.channel_id,
             "io_port_id": alert.io_port_id,
             "camera_name": camera_name,

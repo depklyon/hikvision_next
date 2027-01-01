@@ -10,7 +10,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import slugify
 
 from . import HikvisionConfigEntry
-from .const import CONF_ALARM_SERVER_HOST, SECONDARY_COORDINATOR
+from .const import CONF_ALARM_SERVER_HOST, EVENTS_COORDINATOR, SECONDARY_COORDINATOR
 from .isapi import StorageInfo
 
 NOTIFICATION_HOST_KEYS = [
@@ -29,17 +29,20 @@ async def async_setup_entry(
     """Add diagnostic sensors for hikvision alarm server settings and storage items."""
 
     device = entry.runtime_data
-    coordinator = device.coordinators.get(SECONDARY_COORDINATOR)
+    events_coordinator = device.coordinators.get(EVENTS_COORDINATOR)
+    secondary_coordinator = device.coordinators.get(SECONDARY_COORDINATOR)
 
     entities = []
-    if coordinator:
+    if secondary_coordinator and device.capabilities.support_alarm_server:
         for key in NOTIFICATION_HOST_KEYS:
-            entities.append(AlarmServerSensor(coordinator, key))
+            entities.append(AlarmServerSensor(secondary_coordinator, key))
 
+    if events_coordinator:
         for item in list(device.storage):
-            entities.append(StorageSensor(coordinator, item))
+            entities.append(StorageSensor(events_coordinator, item))
 
-        async_add_entities(entities, update_before_add=True)
+    if entities:
+        async_add_entities(entities)
 
 
 class AlarmServerSensor(CoordinatorEntity, SensorEntity):
@@ -62,8 +65,8 @@ class AlarmServerSensor(CoordinatorEntity, SensorEntity):
     @property
     def native_value(self) -> str | None:
         """Return the state of the sensor."""
-        host = self.coordinator.data.get(CONF_ALARM_SERVER_HOST)
-        return host.get(self.key)
+        host = self.coordinator.data.get(CONF_ALARM_SERVER_HOST) if self.coordinator.data else None
+        return host.get(self.key) if isinstance(host, dict) else None
 
 
 class StorageSensor(CoordinatorEntity, SensorEntity):
@@ -92,10 +95,12 @@ class StorageSensor(CoordinatorEntity, SensorEntity):
     @property
     def extra_state_attributes(self):
         """Return extra attributes."""
-        attrs = {}
-        attrs["type"] = self.hdd.type
-        attrs["capacity"] = self.hdd.capacity
-        attrs["freespace"] = self.hdd.freespace
-        if self.hdd.ip:
-            attrs["ip"] = self.hdd.ip
+        hdd = self.coordinator.device.get_storage_device_by_id(self.hdd.id) or self.hdd
+        attrs = {
+            "type": hdd.type,
+            "capacity": hdd.capacity,
+            "freespace": hdd.freespace,
+        }
+        if hdd.ip:
+            attrs["ip"] = hdd.ip
         return attrs

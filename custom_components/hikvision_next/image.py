@@ -76,6 +76,7 @@ class SnapshotFile(ImageEntity):
 
         ImageEntity.__init__(self, hass)
 
+        self._attr_device_info = device.hass_device_info(camera.id)
         self._attr_unique_id = slugify(f"{device.device_info.serial_no.lower()}_{stream_info.id}_snapshot")
         self.entity_id = f"image.{self.unique_id}"
         self._attr_translation_key = "snapshot"
@@ -106,6 +107,8 @@ class SnapshotFile(ImageEntity):
         filename: Template,
     ) -> None:
         """Update the file_path."""
+        if isinstance(filename, Template) and filename.hass is None:
+            filename.hass = self.hass
         self.file_path = filename.async_render(variables={ATTR_ENTITY_ID: self.entity_id})
         self._attr_image_last_updated = dt_util.utcnow()
         self.async_write_ha_state()
@@ -193,50 +196,56 @@ class EventImage(ImageEntity):
 
         target_prefix = f"{self.event.id}_{self.target}" if self.target else self.event.id
 
+        extensions = ("jpeg", "jpg", "png", "webp", "gif")
+
         # 1. Check isolated camera media directory first (preferred)
         camera_media_dir = get_camera_media_dir(self.hass, self.device, self.camera.id)
         if camera_media_dir.exists():
-            latest_file = camera_media_dir / f"{target_prefix}_latest.jpeg"
-            if latest_file.exists():
-                return latest_file
+            for extension in extensions:
+                latest_file = camera_media_dir / f"{target_prefix}_latest.{extension}"
+                if latest_file.exists():
+                    return latest_file
             matching = sorted(
                 camera_media_dir.glob(f"{target_prefix}*.*"),
                 key=lambda p: p.stat().st_mtime if not p.name.endswith(".tmp") else 0,
                 reverse=True,
             )
             for f in matching:
-                if not f.name.endswith(".tmp") and not f.name.endswith(".tmp.jpeg"):
+                if not f.name.endswith(".tmp") and ".tmp." not in f.name:
                     return f
 
         # 2. Check root media directory fallback (legacy flat path)
         media_root = get_media_dir(self.hass) / DOMAIN / f"channel_{self.camera.id}"
         if media_root.exists():
-            latest_file = media_root / f"{target_prefix}_latest.jpeg"
-            if latest_file.exists():
-                return latest_file
+            for extension in extensions:
+                latest_file = media_root / f"{target_prefix}_latest.{extension}"
+                if latest_file.exists():
+                    return latest_file
             matching = sorted(
                 media_root.glob(f"{target_prefix}*.*"),
                 key=lambda p: p.stat().st_mtime if not p.name.endswith(".tmp") else 0,
                 reverse=True,
             )
             for f in matching:
-                if not f.name.endswith(".tmp") and not f.name.endswith(".tmp.jpeg"):
+                if not f.name.endswith(".tmp") and ".tmp." not in f.name:
                     return f
 
-        # 2. Check www fallback directory
+        # 3. Check www fallback directory
+        entry_id = self.device.entry.entry_id if self.device.entry else "default"
         www_base = Path(
             self.hass.config.path(
                 "www",
                 DOMAIN,
-                self.device.entry.entry_id,
+                entry_id,
                 f"channel_{self.camera.id}",
             )
         )
         if www_base.exists():
-            latest_file = www_base / f"{target_prefix}_latest.jpeg"
-            if latest_file.exists():
-                return latest_file
-            for extension in ("jpeg", "jpg", "png", "webp", "gif"):
+            for extension in extensions:
+                latest_file = www_base / f"{target_prefix}_latest.{extension}"
+                if latest_file.exists():
+                    return latest_file
+            for extension in extensions:
                 path = www_base / f"{target_prefix}.{extension}"
                 if path.exists():
                     return path
@@ -246,7 +255,7 @@ class EventImage(ImageEntity):
                 reverse=True,
             )
             for f in matching:
-                if not f.name.endswith(".tmp") and not f.name.endswith(".tmp.jpeg"):
+                if not f.name.endswith(".tmp") and ".tmp." not in f.name:
                     return f
 
         return camera_media_dir / f"{target_prefix}.jpeg"
@@ -257,7 +266,12 @@ class EventImage(ImageEntity):
         try:
             path = self.file_path
             if path.exists():
-                self._attr_content_type = "image/jpeg"
+                content_type_map = {
+                    ".png": "image/png",
+                    ".webp": "image/webp",
+                    ".gif": "image/gif",
+                }
+                self._attr_content_type = content_type_map.get(path.suffix.lower(), "image/jpeg")
                 self._attr_image_last_updated = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
                 return path.read_bytes()
         except FileNotFoundError:

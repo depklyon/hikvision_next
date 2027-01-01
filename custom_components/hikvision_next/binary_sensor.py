@@ -81,14 +81,21 @@ class TargetBinarySensor(BinarySensorEntity):
         )
 
     @callback
-    def _handle_event(self, state: bool, attributes: dict) -> None:
+    def _handle_event(self, state: bool | None, attributes: dict) -> None:
         """Handle incoming event signal."""
+        if state is None:
+            merged = dict(self._attr_extra_state_attributes or {})
+            merged.update(attributes)
+            self._attr_extra_state_attributes = merged
+            self.async_write_ha_state()
+            return
+
         if self._reset_timer_cancel:
             self._reset_timer_cancel()
             self._reset_timer_cancel = None
 
         self._attr_is_on = state
-        self._attr_extra_state_attributes = attributes
+        self._attr_extra_state_attributes = dict(attributes)
         self.async_write_ha_state()
 
         if state:
@@ -126,7 +133,7 @@ class EventBinarySensor(BinarySensorEntity):
         self._attr_unique_id = self.entity_id
         self._attr_translation_key = event.id
         if event.id == EVENT_IO:
-            self._attr_translation_placeholders = {"io_port_id": event.io_port_id}
+            self._attr_translation_placeholders = {"io_port_id": str(event.io_port_id)}
         self._attr_device_class = EVENTS[event.id]["device_class"]
         self._attr_device_info = device.hass_device_info(device_id)
         self._attr_entity_registry_enabled_default = not event.disabled
@@ -143,14 +150,21 @@ class EventBinarySensor(BinarySensorEntity):
         )
 
     @callback
-    def _handle_event(self, state: bool, attributes: dict) -> None:
+    def _handle_event(self, state: bool | None, attributes: dict) -> None:
         """Handle incoming event signal."""
+        if state is None:
+            merged = dict(self._attr_extra_state_attributes or {})
+            merged.update(attributes)
+            self._attr_extra_state_attributes = merged
+            self.async_write_ha_state()
+            return
+
         if self._reset_timer_cancel:
             self._reset_timer_cancel()
             self._reset_timer_cancel = None
 
         self._attr_is_on = state
-        self._attr_extra_state_attributes = attributes
+        self._attr_extra_state_attributes = dict(attributes)
         self.async_write_ha_state()
 
         if state:

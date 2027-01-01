@@ -20,6 +20,7 @@ from .const import (
     ATTR_CONFIG_ENTRY_ID,
     DOMAIN,
 )
+from .helpers import is_global_settings_entry
 from .isapi import ISAPIForbiddenError, ISAPIUnauthorizedError
 
 ACTION_ISAPI_REQUEST_SCHEMA = vol.Schema(
@@ -39,20 +40,23 @@ def setup_services(hass: HomeAssistant) -> None:
         """Handle the reboot action call."""
         entry_id = call.data.get(ATTR_CONFIG_ENTRY_ID)
         entry = hass.config_entries.async_get_entry(entry_id)
-        if not entry:
-            raise HomeAssistantError(f"Config entry '{entry_id}' not found")
+        if not entry or is_global_settings_entry(entry) or not entry.runtime_data:
+            raise HomeAssistantError(f"Hikvision device config entry '{entry_id}' not found or not loaded")
         device = entry.runtime_data
         try:
             await device.reboot()
         except (HTTPStatusError, ISAPIForbiddenError, ISAPIUnauthorizedError) as ex:
-            raise HomeAssistantError(ex.response.content) from ex
+            content = ex.response.content
+            if isinstance(content, bytes):
+                content = content.decode("utf-8", errors="replace")
+            raise HomeAssistantError(str(content)) from ex
 
     async def handle_isapi_request(call: ServiceCall) -> ServiceResponse:
         """Handle the custom ISAPI request action call."""
         entry_id = call.data.get(ATTR_CONFIG_ENTRY_ID)
         entry = hass.config_entries.async_get_entry(entry_id)
-        if not entry:
-            raise HomeAssistantError(f"Config entry '{entry_id}' not found")
+        if not entry or is_global_settings_entry(entry) or not entry.runtime_data:
+            raise HomeAssistantError(f"Hikvision device config entry '{entry_id}' not found or not loaded")
         device = entry.runtime_data
         method = call.data.get("method", "POST")
         path = call.data["path"].strip("/")
@@ -61,10 +65,10 @@ def setup_services(hass: HomeAssistant) -> None:
             response = await device.request(method, path, present="xml", data=payload)
         except (HTTPStatusError, ISAPIForbiddenError, ISAPIUnauthorizedError) as ex:
             if isinstance(ex.response.content, bytes):
-                response = ex.response.content.decode("utf-8")
+                response = ex.response.content.decode("utf-8", errors="replace")
             else:
                 response = ex.response.content
-        return {"data": response.replace("\r", "")}
+        return {"data": str(response).replace("\r", "")}
 
     hass.services.async_register(
         DOMAIN,

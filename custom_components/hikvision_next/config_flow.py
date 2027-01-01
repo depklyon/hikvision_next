@@ -94,7 +94,7 @@ class HikvisionConfigFlow(ConfigFlow, domain=DOMAIN):
             except ISAPIUnauthorizedError:
                 errors["base"] = "invalid_auth"
             except Exception as ex:  # pylint: disable=broad-except
-                _LOGGER.error("Unexpected %s %s", {type(ex).__name__}, ex)
+                _LOGGER.error("Unexpected %s %s", type(ex).__name__, ex)
                 errors["base"] = f"Unexpected {type(ex).__name__}: {ex}"
 
             if not errors:
@@ -106,6 +106,7 @@ class HikvisionConfigFlow(ConfigFlow, domain=DOMAIN):
                         data_updates=user_input_validated,
                     )
                 if self.source == SOURCE_REAUTH:
+                    await self.async_set_unique_id(device.device_info.serial_no, raise_on_progress=False)
                     self._abort_if_unique_id_mismatch()
                     return self.async_update_reload_and_abort(
                         self._entry,

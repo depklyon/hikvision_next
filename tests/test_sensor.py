@@ -92,3 +92,50 @@ async def test_facedetection_entities(
         if platform == "image":
             entity_id = f"{entity_id}_last_image"
         assert entity_registry.async_get(entity_id)
+
+
+@pytest.mark.parametrize("init_integration", ["DS-7608NXI-I2"], indirect=True)
+async def test_storage_sensor_updates_live_attributes(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+) -> None:
+    """Test StorageSensor reads live device.storage attributes and handles empty alarm server data."""
+    from custom_components.hikvision_next.const import EVENTS_COORDINATOR, SECONDARY_COORDINATOR
+    from custom_components.hikvision_next.sensor import AlarmServerSensor
+
+    device = init_integration.runtime_data
+    entity_id = "sensor.ds_7608nxi_i0_0p_s0000000000ccrrj00000000wcvu_1_hdd1"
+    device.storage[0].freespace = 123456
+    device.storage[0].status = "error"
+    device.coordinators[EVENTS_COORDINATOR].async_update_listeners()
+    await hass.async_block_till_done()
+
+    state = hass.states.get(entity_id)
+    assert state is not None
+    assert state.state == "ERROR"
+    assert state.attributes["freespace"] == 123456
+
+    secondary = device.coordinators[SECONDARY_COORDINATOR]
+    secondary.data = {}
+    sensor = AlarmServerSensor(secondary, "address")
+    assert sensor.native_value is None
+
+
+@pytest.mark.parametrize("init_integration", ["DS-2CD2146G2-ISU"], indirect=True)
+async def test_init_coordinators_without_holiday_or_alarm_server(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+) -> None:
+    """Test init_coordinators does not crash on missing capabilities.storage attribute."""
+    from unittest.mock import AsyncMock, patch
+    from custom_components.hikvision_next.const import SECONDARY_COORDINATOR
+
+    device = init_integration.runtime_data
+    device.capabilities.support_holiday_mode = False
+    device.capabilities.support_alarm_server = False
+    with patch(
+        "custom_components.hikvision_next.coordinator.EventsCoordinator.async_config_entry_first_refresh",
+        new=AsyncMock(),
+    ):
+        await device.init_coordinators()
+    assert SECONDARY_COORDINATOR not in device.coordinators

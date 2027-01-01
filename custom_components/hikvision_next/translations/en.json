@@ -3,7 +3,8 @@
     "abort": {
       "already_configured": "Device is already configured",
       "reauth_successful": "Re-authentication was successful",
-      "reconfigure_successful": "Re-configuration was successful"
+      "reconfigure_successful": "Re-configuration was successful",
+      "unique_id_mismatch": "Device serial number does not match the configured device"
     },
     "step": {
       "user": {
@@ -100,6 +101,9 @@
       },
       "io": {
         "name": "Alarm Input {io_port_id}"
+      },
+      "pir": {
+        "name": "PIR"
       }
     },
     "switch": {
@@ -138,6 +142,9 @@
       },
       "io": {
         "name": "Alarm Input {io_port_id}"
+      },
+      "pir": {
+        "name": "PIR Detection"
       }
     },
     "camera": {

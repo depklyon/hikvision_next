@@ -7,19 +7,19 @@ from typing import Any
 import voluptuous as vol
 
 from homeassistant.components.device_automation import DEVICE_TRIGGER_BASE_SCHEMA
-from homeassistant.components.homeassistant.triggers import event as event_trigger
 from homeassistant.const import (
     CONF_DEVICE_ID,
     CONF_DOMAIN,
     CONF_PLATFORM,
     CONF_TYPE,
 )
-from homeassistant.core import CALLBACK_TYPE, HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, Event, HassJob, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.trigger import TriggerActionType, TriggerInfo
 from homeassistant.helpers.typing import ConfigType
 
 from .const import DOMAIN, HIKVISION_EVENT
+from .helpers import is_global_settings_entry
 
 CONF_EVENT_TYPE = "event_type"
 CONF_DETECTION_TARGET = "detection_target"
@@ -55,9 +55,14 @@ async def async_get_triggers(
     if not device_entry:
         return []
 
-    # Verify device belongs to this integration
-    entry_id = next(iter(device_entry.config_entries), None)
-    if not entry_id:
+    # Verify device belongs to a non-global-settings config entry for this integration
+    valid_entry = False
+    for entry_id in device_entry.config_entries:
+        entry = hass.config_entries.async_get_entry(entry_id)
+        if entry and entry.domain == DOMAIN and not is_global_settings_entry(entry):
+            valid_entry = True
+            break
+    if not valid_entry:
         return []
 
     triggers = []
@@ -82,13 +87,19 @@ async def async_attach_trigger(
 ) -> CALLBACK_TYPE:
     """Attach a trigger."""
 
+    expected_device_id = config[CONF_DEVICE_ID]
     trigger_type = config[CONF_TYPE]
     trigger_spec = TRIGGER_TYPES.get(trigger_type, {})
     target_event = trigger_spec.get("event")
     required_target = trigger_spec.get("target")
+    trigger_data = trigger_info["trigger_data"]
+    job = HassJob(action, f"hikvision device trigger {trigger_info}")
 
-    async def _handle_event(event: Any) -> None:
+    @callback
+    def _handle_event(event: Event) -> None:
         data = event.data
+        if data.get("device_id") != expected_device_id:
+            return
         if target_event and data.get("event_id") != target_event:
             return
         if data.get("event_state") == "inactive":
@@ -99,24 +110,18 @@ async def async_attach_trigger(
             if required_target not in targets and primary_target != required_target:
                 return
 
-        return await action(
+        hass.loop.call_soon(
+            hass.async_run_hass_job,
+            job,
             {
                 "trigger": {
-                    **trigger_info.trigger_data,
+                    **trigger_data,
                     "platform": "device",
                     "event": event,
                     "description": f"Hikvision {trigger_type} triggered",
                 }
-            }
+            },
+            event.context,
         )
 
-    event_config = event_trigger.TRIGGER_SCHEMA(
-        {
-            event_trigger.CONF_PLATFORM: "event",
-            event_trigger.CONF_EVENT_TYPE: HIKVISION_EVENT,
-        }
-    )
-
-    return await event_trigger.async_attach_trigger(
-        hass, event_config, _handle_event, trigger_info
-    )
+    return hass.bus.async_listen(HIKVISION_EVENT, _handle_event)

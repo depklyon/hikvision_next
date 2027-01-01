@@ -10,7 +10,7 @@ import json
 import logging
 import re
 from typing import Any, AsyncIterator
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 from httpx import HTTPStatusError
@@ -48,6 +48,14 @@ from .utils import bool_to_str, deep_get, parse_isapi_response, str_to_bool
 Node = dict[str, Any]
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    """Safely convert a value to int, returning default on None or invalid values."""
+    try:
+        return int(value)
+    except (ValueError, TypeError):
+        return default
 
 
 def normalize_event_id(raw_event_id: str | None) -> str:
@@ -207,7 +215,7 @@ class ISAPIClient:
                             model=source.get("model", "Unknown"),
                             serial_no=serial_no,
                             firmware=source.get("firmwareVersion"),
-                            input_port=int(source.get("srcInputPort")),
+                            input_port=_safe_int(source.get("srcInputPort"), 0),
                             connection_type=CONNECTION_TYPE_PROXIED,
                             ip_addr=source.get("ipAddress"),
                             ip_port=source.get("managePortNo"),
@@ -233,7 +241,7 @@ class ISAPIClient:
                             name=analog_camera.get("name"),
                             model=analog_camera.get("resDesc"),
                             serial_no=device_serial_no,
-                            input_port=int(analog_camera.get("inputPort")),
+                            input_port=_safe_int(analog_camera.get("inputPort"), _safe_int(camera_id, 0)),
                             connection_type=CONNECTION_TYPE_DIRECT,
                             streams=await self.get_camera_streams(camera_id),
                         )
@@ -276,14 +284,14 @@ class ISAPIClient:
             is_proxy = False
 
             if event_id == EVENT_IO:
-                io_port = int(event_trigger.get("inputIOPortID", 0))
+                io_port = _safe_int(event_trigger.get("inputIOPortID"), 0)
                 if not io_port:
-                    io_port = int(event_trigger.get("dynInputIOPortID", 0))
+                    io_port = _safe_int(event_trigger.get("dynInputIOPortID"), 0)
                     is_proxy = io_port > 0
             else:
-                channel_id = int(event_trigger.get("videoInputChannelID", 0))
+                channel_id = _safe_int(event_trigger.get("videoInputChannelID"), 0)
                 if not channel_id:
-                    channel_id = int(event_trigger.get("dynVideoInputChannelID", 0))
+                    channel_id = _safe_int(event_trigger.get("dynVideoInputChannelID"), 0)
                     is_proxy = channel_id > 0
 
                 # Check for channel suffix in event_type or trigger id (e.g. facedetection-1)
@@ -307,7 +315,11 @@ class ISAPIClient:
                 id=event_id,
                 url=url,
                 is_proxy=is_proxy,
-                notifications=[notify.get("notificationMethod") for notify in notifications] if notifications else [],
+                notifications=[
+                    notify.get("notificationMethod")
+                    for notify in notifications
+                    if isinstance(notify, dict) and notify.get("notificationMethod")
+                ],
             )
 
         events = []
@@ -344,12 +356,19 @@ class ISAPIClient:
             if isinstance(channel_events, dict):
                 channel_events = [channel_events]
             for event_cap in channel_events:
-                event_types = deep_get(event_cap, "eventType").get("@opt", "").split(",")
-                channel_id = int(event_cap.get("channelID", 1))
+                if not isinstance(event_cap, dict):
+                    continue
+                event_type_node = deep_get(event_cap, "eventType")
+                if isinstance(event_type_node, dict):
+                    raw_types = event_type_node.get("@opt", "")
+                elif isinstance(event_type_node, str):
+                    raw_types = event_type_node
+                else:
+                    continue
+                event_types = [t.strip() for t in raw_types.split(",") if t.strip()]
+                channel_id = _safe_int(event_cap.get("channelID"), 1)
                 for event_type in event_types:
-                    event_id = event_type.lower()
-                    if event_id in EVENTS_ALTERNATE_ID:
-                        event_id = EVENTS_ALTERNATE_ID[event_id]
+                    event_id = normalize_event_id(event_type)
                     if event_id not in EVENTS:
                         continue
                     if not [e for e in events if (e.id == event_id and e.channel_id == channel_id)]:
@@ -452,14 +471,16 @@ class ISAPIClient:
                     storage = [storage]
                 if storage:
                     for item in storage:
+                        if not isinstance(item, dict):
+                            continue
                         storage_list.append(  # noqa: PERF401
                             StorageInfo(
-                                id=int(item.get("id")),
+                                id=_safe_int(item.get("id"), 0),
                                 name=item.get("hddName"),
                                 type=item.get("hddType"),
                                 status=item.get("status"),
-                                capacity=int(item.get("capacity")),
-                                freespace=int(item.get("freeSpace")),
+                                capacity=_safe_int(item.get("capacity"), 0),
+                                freespace=_safe_int(item.get("freeSpace"), 0),
                                 property=item.get("property"),
                             )
                         )
@@ -474,14 +495,16 @@ class ISAPIClient:
                     storage = [storage]
                 if storage:
                     for item in storage:
+                        if not isinstance(item, dict):
+                            continue
                         storage_list.append(  # noqa: PERF401
                             StorageInfo(
-                                id=int(item.get("id")),
+                                id=_safe_int(item.get("id"), 0),
                                 name=item.get("path"),
                                 type=item.get("nasType"),
                                 status=item.get("status"),
-                                capacity=int(item.get("capacity")),
-                                freespace=int(item.get("freeSpace")),
+                                capacity=_safe_int(item.get("capacity"), 0),
+                                freespace=_safe_int(item.get("freeSpace"), 0),
                                 property=item.get("property"),
                                 ip=item.get("ipAddress"),
                             )
@@ -539,9 +562,7 @@ class ISAPIClient:
 
         if mutex_list := response.get("MutexFunctionList"):
             for mutex_item in mutex_list:
-                mutex_event_id = mutex_item.get("mutexFunction")
-                if EVENTS_ALTERNATE_ID.get(mutex_event_id):
-                    mutex_event_id = EVENTS_ALTERNATE_ID[mutex_event_id]
+                mutex_event_id = normalize_event_id(mutex_item.get("mutexFunction"))
 
                 mutex_issues.append(
                     MutexIssue(
@@ -555,7 +576,7 @@ class ISAPIClient:
         """Set event detection state."""
         if not event.url:
             _LOGGER.warning("Cannot set event enabled state. Unknown event URL %s", event.id)
-            return False
+            return
         # Validate that this event switch is not mutually exclusive with another enabled one
         mutex_issues = []
         if channel_id != 0 and is_enabled and self.capabilities.support_event_mutex_checking:
@@ -564,6 +585,8 @@ class ISAPIClient:
         if not mutex_issues:
             data = await self.request(GET, event.url)
             node = self._get_event_state_node(event)
+            if not isinstance(data, dict) or node not in data or not isinstance(data[node], dict) or "enabled" not in data[node]:
+                return
             new_state = bool_to_str(is_enabled)
             if new_state == data[node]["enabled"]:
                 return
@@ -596,24 +619,47 @@ class ISAPIClient:
         """Get holiday state."""
 
         data = await self.request(GET, "System/Holidays")
-        holiday = data["HolidayList"]["holiday"][holiday_index]
-        return str_to_bool(holiday["enabled"]["#text"])
+        holidays = deep_get(data, "HolidayList.holiday", [])
+        if holiday_index >= len(holidays) or not isinstance(holidays[holiday_index], dict):
+            return False
+        holiday = holidays[holiday_index]
+        enabled = holiday.get("enabled")
+        if isinstance(enabled, dict):
+            enabled = enabled.get("#text")
+        return str_to_bool(enabled)
 
     async def set_holiday_enabled_state(self, is_enabled: bool, holiday_index=0) -> None:
         """Enable or disable holiday, by enable set time span to year starting from today."""
 
         data = await self.request(GET, "System/Holidays")
-        holiday = data["HolidayList"]["holiday"][holiday_index]
-        new_state = bool_to_str(is_enabled)
-        if new_state == holiday["enabled"]["#text"]:
+        holidays = deep_get(data, "HolidayList.holiday", [])
+        if holiday_index >= len(holidays) or not isinstance(holidays[holiday_index], dict):
             return
-        holiday["enabled"]["#text"] = new_state
+        holiday = holidays[holiday_index]
+        new_state = bool_to_str(is_enabled)
+        current_enabled = holiday.get("enabled")
+        if isinstance(current_enabled, dict):
+            if new_state == current_enabled.get("#text"):
+                return
+            current_enabled["#text"] = new_state
+        else:
+            if new_state == current_enabled:
+                return
+            holiday["enabled"] = new_state
         if is_enabled:
             today = datetime.date.today()
-            holiday["holidayMode"]["#text"] = "date"
+            try:
+                end_date = today.replace(year=today.year + 1)
+            except ValueError:
+                end_date = today.replace(year=today.year + 1, day=28)
+            holiday_mode = holiday.get("holidayMode")
+            if isinstance(holiday_mode, dict):
+                holiday_mode["#text"] = "date"
+            else:
+                holiday["holidayMode"] = "date"
             holiday["holidayDate"] = {
                 "startDate": today.strftime("%Y-%m-%d"),
-                "endDate": today.replace(year=today.year + 1).strftime("%Y-%m-%d"),
+                "endDate": end_date.strftime("%Y-%m-%d"),
             }
             holiday.pop("holidayWeek", None)
             holiday.pop("holidayMonth", None)
@@ -632,10 +678,12 @@ class ISAPIClient:
         if not data:
             return None
         host = self._get_event_notification_host(data)
+        if not host:
+            return None
 
         return AlarmServer(
             ip_address=host.get("ipAddress"),
-            port_no=int(host.get("portNo")),
+            port_no=_safe_int(host.get("portNo"), 0),
             url=host.get("url"),
             protocol_type=host.get("protocolType"),
             host_name=host.get("hostName"),
@@ -645,22 +693,27 @@ class ISAPIClient:
         """Set event notifications listener server."""
 
         address = urlparse(base_url)
+        if not address.hostname:
+            return
         data = await self.request(GET, "Event/notification/httpHosts")
         if not data:
             return
         host = self._get_event_notification_host(data)
+        if not host:
+            return
 
-        old_address = ""
         if host.get("addressingFormatType") == "ipaddress":
             old_address = host.get("ipAddress")
         else:
-            old_address = host.get("hostname")
+            old_address = host.get("hostName")
+
+        target_port = address.port or (443 if address.scheme == "https" else 80)
 
         if (
-            host["protocolType"] == address.scheme.upper()
+            host.get("protocolType") == address.scheme.upper()
             and old_address == address.hostname
-            and host.get("portNo") == str(address.port)
-            and host["url"] == path
+            and str(host.get("portNo")) == str(target_port)
+            and host.get("url") == path
         ):
             return
         host["url"] = path
@@ -682,7 +735,7 @@ class ISAPIClient:
             del host["ipAddress"]
             host["hostName"] = address.hostname
 
-        host["portNo"] = address.port or (443 if address.scheme == "https" else 80)
+        host["portNo"] = target_port
         host["httpAuthenticationMethod"] = "none"
 
         xml = xmltodict.unparse(data)
@@ -697,7 +750,7 @@ class ISAPIClient:
         """Parse incoming EventNotificationAlert XML message."""
 
         # Fix for some cameras sending non html encoded data
-        xml = xml.replace("&", "&amp;")
+        xml = re.sub(r"&(?!amp;|lt;|gt;|quot;|apos;|#)", "&amp;", xml)
 
         data = xmltodict.parse(xml)
         alert = data["EventNotificationAlert"]
@@ -705,13 +758,16 @@ class ISAPIClient:
         event_id = alert.get("eventType")
         if not event_id or event_id == "duration":
             # <EventNotificationAlert version="2.0"
-            event_id = alert["DurationList"]["Duration"]["relationEvent"]
+            duration = deep_get(alert, "DurationList.Duration")
+            if isinstance(duration, list) and duration:
+                duration = duration[0]
+            event_id = duration.get("relationEvent") if isinstance(duration, dict) else None
 
         # Normalize event type (handles alternates and channel suffixes like facedetection-1)
         event_id = normalize_event_id(event_id)
 
-        channel_id = int(alert.get("channelID", alert.get("dynChannelID", 0)))
-        io_port_id = int(alert.get("inputIOPortID", 0))
+        channel_id = _safe_int(alert.get("channelID") or alert.get("dynChannelID"), 0)
+        io_port_id = _safe_int(alert.get("inputIOPortID"), 0)
 
         # Check for channel suffix in raw eventType if channel_id is 0
         raw_event_type = str(alert.get("eventType", ""))
@@ -839,10 +895,16 @@ class ISAPIClient:
             full_url = self.get_isapi_url(url)
             chunks = self.request_bytes(GET, full_url, params=params)
         data = b"".join([chunk async for chunk in chunks])
+        if not data:
+            return None
 
         if data.startswith(b"<?xml "):
-            error = xmltodict.parse(data)
-            status_code = int(deep_get(error, "ResponseStatus.statusCode"))
+            try:
+                error = xmltodict.parse(data)
+                status_code = int(deep_get(error, "ResponseStatus.statusCode"))
+            except Exception as ex:  # pylint: disable=broad-except
+                _LOGGER.warning("Failed to parse XML error response for %s: %s", url, ex)
+                return None
             if status_code == 6 and not stream.use_alternate_picture_url:
                 # handle 'Invalid XML Content' for some cameras, use alternate url for still image
                 stream.use_alternate_picture_url = True
@@ -850,6 +912,8 @@ class ISAPIClient:
             if status_code == 3 and attempt < 2:
                 # handle 'Device Error', try again
                 return await self.get_camera_image(stream, width, height, attempt + 1)
+            _LOGGER.warning("Camera returned XML error response (statusCode=%s) for %s", status_code, url)
+            return None
 
         return data
 
@@ -865,16 +929,17 @@ class ISAPIClient:
         if not self._session:
             self._session = httpx.AsyncClient(timeout=self.timeout, verify=self.verify_ssl)
 
-        url = urljoin(self.host, self.isapi_prefix + "/System/deviceInfo")
+        url = self.get_isapi_url("System/deviceInfo")
         _LOGGER.debug("--- [WWW-Authenticate detection] %s", self.host)
         response = await self._session.get(url)
         if response.status_code == 401:
             www_authenticate = response.headers.get("WWW-Authenticate", "")
             _LOGGER.debug("WWW-Authenticate header: %s", www_authenticate)
-            if "Basic" in www_authenticate:
-                self._auth_method = httpx.BasicAuth(self.username, self.password)
-            elif "Digest" in www_authenticate:
+            www_auth_lower = www_authenticate.lower()
+            if "digest" in www_auth_lower:
                 self._auth_method = httpx.DigestAuth(self.username, self.password)
+            elif "basic" in www_auth_lower:
+                self._auth_method = httpx.BasicAuth(self.username, self.password)
 
         if not self._auth_method:
             _LOGGER.error("Authentication method not detected, %s", response.status_code)
@@ -902,7 +967,7 @@ class ISAPIClient:
                 method,
                 full_url,
                 auth=self._auth_method,
-                data=data,
+                content=data,
                 timeout=self.timeout,
             )
             response.raise_for_status()
@@ -937,6 +1002,22 @@ class ISAPIClient:
                 await self._detect_auth_method()
 
             async with self._session.stream(method, full_url, auth=self._auth_method, **data) as response:
+                if response.status_code == HTTPStatus.UNAUTHORIZED:
+                    raise ISAPIUnauthorizedError(
+                        HTTPStatusError("Unauthorized", request=response.request, response=response)
+                    )
+                if response.status_code >= 400:
+                    body = await response.aread()
+                    if body.startswith(b"<?xml "):
+                        yield body
+                    else:
+                        _LOGGER.warning(
+                            "Failed request [%s] %s | HTTP %s",
+                            method,
+                            full_url,
+                            response.status_code,
+                        )
+                    return
                 async for chunk in response.aiter_bytes():
                     yield chunk
         except httpx.HTTPError as ex:
@@ -950,9 +1031,14 @@ class ISAPISetEventStateMutexError(Exception):
         """Initialize exception."""
         self.event = event
         self.mutex_issues = mutex_issues
-        self.message = f"""You cannot enable {EVENTS[event.id]['label']} events.
-            Please disable {EVENTS[mutex_issues[0].event_id]['label']}
-            on channels {mutex_issues[0].channels} first"""
+        event_label = EVENTS.get(event.id, {}).get("label", event.id)
+        conflict_id = mutex_issues[0].event_id
+        conflict_label = EVENTS.get(conflict_id, {}).get("label", conflict_id)
+        self.message = (
+            f"You cannot enable {event_label} events. "
+            f"Please disable {conflict_label} "
+            f"on channels {mutex_issues[0].channels} first"
+        )
 
 
 class ISAPIUnauthorizedError(Exception):

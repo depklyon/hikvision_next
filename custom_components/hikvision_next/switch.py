@@ -64,7 +64,7 @@ class EventSwitch(CoordinatorEntity, SwitchEntity):
         self._attr_device_info = coordinator.device.hass_device_info(device_id)
         self._attr_translation_key = event.id
         if event.id == EVENT_IO:
-            self._attr_translation_placeholders = {"io_port_id": event.io_port_id}
+            self._attr_translation_placeholders = {"io_port_id": str(event.io_port_id)}
         self._attr_entity_registry_enabled_default = not event.disabled
         self.device_id = device_id
         self.event = event
@@ -110,7 +110,7 @@ class NVROutputSwitch(CoordinatorEntity, SwitchEntity):
         )
         self._attr_unique_id = self.entity_id
         self._attr_device_info = coordinator.device.hass_device_info(0)
-        self._attr_translation_placeholders = {"port_no": port_no}
+        self._attr_translation_placeholders = {"port_no": str(port_no)}
         self._port_no = port_no
 
     @property

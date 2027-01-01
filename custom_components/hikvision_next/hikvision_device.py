@@ -77,11 +77,7 @@ class HikvisionDevice(ISAPIClient):
         # create coordinators
         self.coordinators = {}
         self.coordinators[EVENTS_COORDINATOR] = EventsCoordinator(self.hass, self)
-        if (
-            self.capabilities.support_holiday_mode
-            or self.capabilities.support_alarm_server
-            or self.capabilities.storage
-        ):
+        if self.capabilities.support_holiday_mode or self.capabilities.support_alarm_server:
             self.coordinators[SECONDARY_COORDINATOR] = SecondaryCoordinator(self.hass, self)
 
         if self.control_alarm_server_host and self.capabilities.support_alarm_server:
@@ -94,16 +90,20 @@ class HikvisionDevice(ISAPIClient):
     def hass_device_info(self, camera_id: int = 0) -> DeviceInfo:
         """Return Home Assistant entity device information."""
         if camera_id == 0:
-            return DeviceInfo(
+            info = DeviceInfo(
                 manufacturer=self.device_info.manufacturer,
                 identifiers={(DOMAIN, self.device_info.serial_no)},
-                connections={(dr.CONNECTION_NETWORK_MAC, self.device_info.mac_address)},
                 model=self.device_info.model,
                 name=self.device_info.name,
                 sw_version=self.device_info.firmware,
             )
+            if self.device_info.mac_address:
+                info["connections"] = {(dr.CONNECTION_NETWORK_MAC, self.device_info.mac_address)}
+            return info
         else:
             camera_info = self.get_camera_by_id(camera_id)
+            if camera_info is None:
+                return self.hass_device_info(0)
             is_ip_camera = isinstance(camera_info, IPCamera)
 
             device_info = DeviceInfo(
@@ -159,7 +159,8 @@ class HikvisionDevice(ISAPIClient):
                 _LOGGER.warning("Unauthorized access to %s, started checking if token expired", self.host)
                 return
             self.auth_token_expired = False
-            self.entry.async_start_reauth(self.hass)
+            if self.entry:
+                self.entry.async_start_reauth(self.hass)
             error = "Unauthorized access"
         elif isinstance(ex, ISAPIForbiddenError):
             error = "Forbidden access"

@@ -18,6 +18,17 @@ class HikvisionTimelinePanel extends HTMLElement {
     this.selectedCamera = 'all';
     this.selectedDate = 'all';
     this.isLoading = false;
+    this._blobUrls = new Set();
+    this._keyHandler = null;
+    this._config = {};
+  }
+
+  setConfig(config) {
+    this._config = config || {};
+  }
+
+  getCardSize() {
+    return 6;
   }
 
   set hass(hass) {
@@ -35,9 +46,28 @@ class HikvisionTimelinePanel extends HTMLElement {
 
   disconnectedCallback() {
     this.stopPlayback();
+    this.revokeBlobUrls();
     if (this._keyHandler) {
       window.removeEventListener('keydown', this._keyHandler);
+      this._keyHandler = null;
     }
+  }
+
+  revokeBlobUrls() {
+    if (!this._blobUrls) return;
+    for (const blobUrl of this._blobUrls) {
+      try {
+        URL.revokeObjectURL(blobUrl);
+      } catch (_) {}
+    }
+    this._blobUrls.clear();
+  }
+
+  formatLocalDate(d) {
+    const year = d.getFullYear();
+    const month = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
   }
 
   async init() {
@@ -67,6 +97,7 @@ class HikvisionTimelinePanel extends HTMLElement {
 
   bindImageFallback(imgEl, url) {
     if (!imgEl || !url) return;
+    imgEl.dataset.requestedUrl = url;
     imgEl.onerror = async () => {
       imgEl.onerror = null;
       if (!this._hass) return;
@@ -74,7 +105,19 @@ class HikvisionTimelinePanel extends HTMLElement {
         const res = await this._hass.fetchWithAuth(url);
         if (res.ok) {
           const blob = await res.blob();
-          imgEl.src = URL.createObjectURL(blob);
+          if (imgEl.dataset.requestedUrl !== url) {
+            return;
+          }
+          if (imgEl.dataset.blobUrl) {
+            try {
+              URL.revokeObjectURL(imgEl.dataset.blobUrl);
+            } catch (_) {}
+            this._blobUrls.delete(imgEl.dataset.blobUrl);
+          }
+          const blobUrl = URL.createObjectURL(blob);
+          this._blobUrls.add(blobUrl);
+          imgEl.dataset.blobUrl = blobUrl;
+          imgEl.src = blobUrl;
         }
       } catch (err) {
         console.error('Image fallback error:', err);
@@ -91,23 +134,27 @@ class HikvisionTimelinePanel extends HTMLElement {
         const key = e.camera_key || (e.device_serial ? `${e.device_serial}_${e.channel_id}` : `channel_${e.channel_id}`);
         const sel = this.selectedCamera;
         const matchesKey = key === sel;
-        const matchesSerial = e.device_serial && (e.device_serial === sel || sel.startsWith(e.device_serial));
+        const matchesSerial = e.device_serial && e.device_serial === sel;
         const matchesChannel = String(e.channel_id) === sel;
         if (!matchesKey && !matchesSerial && !matchesChannel) {
           return false;
         }
       }
       if (this.selectedDate === 'today') {
-        const todayStr = new Date().toISOString().split('T')[0];
+        const todayStr = this.formatLocalDate(new Date());
         if (e.formatted_date !== todayStr) return false;
       } else if (this.selectedDate === 'yesterday') {
         const d = new Date();
         d.setDate(d.getDate() - 1);
-        const yestStr = d.toISOString().split('T')[0];
+        const yestStr = this.formatLocalDate(d);
         if (e.formatted_date !== yestStr) return false;
       }
       return true;
     });
+
+    if (this.filteredEvents.length <= 1 && this.isPlaying) {
+      this.stopPlayback();
+    }
 
     if (this.currentIndex >= this.filteredEvents.length) {
       this.currentIndex = 0;
@@ -115,6 +162,7 @@ class HikvisionTimelinePanel extends HTMLElement {
   }
 
   setupKeyboard() {
+    if (this._keyHandler) return;
     this._keyHandler = (e) => {
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
       if (e.key === 'ArrowLeft') {
@@ -163,6 +211,7 @@ class HikvisionTimelinePanel extends HTMLElement {
   }
 
   startPlayback() {
+    if (this.filteredEvents.length <= 1) return;
     this.isPlaying = true;
     this.playTimer = setInterval(() => {
       this.nextImage();
@@ -198,6 +247,8 @@ class HikvisionTimelinePanel extends HTMLElement {
   async deleteCurrent() {
     const cur = this.filteredEvents[this.currentIndex];
     if (!cur) return;
+    this.stopPlayback();
+    this.renderControls();
     if (!confirm(`Delete image captured on ${cur.formatted_date} ${cur.formatted_time}?`)) return;
 
     try {
@@ -212,9 +263,15 @@ class HikvisionTimelinePanel extends HTMLElement {
         this.events = this.events.filter(e => e.id !== cur.id);
         this.applyFilters();
         this.render();
+      } else {
+        const msg = res.status === 403
+          ? 'Admin privileges are required to delete event images.'
+          : `Failed to delete image (HTTP ${res.status}).`;
+        alert(msg);
       }
     } catch (err) {
       console.error('Delete error:', err);
+      alert('Failed to delete image.');
     }
   }
 
@@ -226,6 +283,12 @@ class HikvisionTimelinePanel extends HTMLElement {
     if (imgEl) {
       imgEl.src = cur.url;
       this.bindImageFallback(imgEl, cur.url);
+    }
+
+    const dlEl = this.shadowRoot.querySelector('#btn-download');
+    if (dlEl) {
+      dlEl.href = cur.url;
+      dlEl.download = cur.filename;
     }
 
     const titleEl = this.shadowRoot.querySelector('#hud-title');
@@ -292,8 +355,10 @@ class HikvisionTimelinePanel extends HTMLElement {
   }
 
   render() {
+    this.revokeBlobUrls();
     const cur = this.filteredEvents[this.currentIndex];
     const total = this.filteredEvents.length;
+    const canDelete = !this._hass || !this._hass.user || Boolean(this._hass.user.is_admin);
 
     // Unique cameras list for dropdown (prioritize backend list of all cameras)
     const cameraMap = new Map();
@@ -317,24 +382,6 @@ class HikvisionTimelinePanel extends HTMLElement {
         cameraMap.set(key, { key, label });
       }
     });
-
-    if (this._hass && this._hass.states) {
-      Object.keys(this._hass.states).forEach(entityId => {
-        if (entityId.startsWith('camera.')) {
-          const stateObj = this._hass.states[entityId];
-          const attrs = (stateObj && stateObj.attributes) || {};
-          const match = entityId.match(/^camera\.([a-z0-9_]+)_(101|1)$/);
-          if (match) {
-            const serialSlug = match[1];
-            const camKey = `${serialSlug}_1`;
-            if (!cameraMap.has(camKey)) {
-              const friendlyName = attrs.friendly_name || serialSlug;
-              cameraMap.set(camKey, { key: camKey, label: friendlyName });
-            }
-          }
-        }
-      });
-    }
 
     const cameras = Array.from(cameraMap.values());
 
@@ -833,8 +880,8 @@ class HikvisionTimelinePanel extends HTMLElement {
 
         <div class="playback-buttons">
           ${cur ? `
-            <a href="${this.escapeHtml(cur.url)}" download="${this.escapeHtml(cur.filename)}" class="ctrl-btn" title="Download Image" target="_blank">⬇</a>
-            <button class="ctrl-btn" id="btn-delete" title="Delete Image">🗑</button>
+            <a id="btn-download" href="${this.escapeHtml(cur.url)}" download="${this.escapeHtml(cur.filename)}" class="ctrl-btn" title="Download Image" target="_blank">⬇</a>
+            ${canDelete ? `<button class="ctrl-btn" id="btn-delete" title="Delete Image">🗑</button>` : ''}
           ` : ''}
           <button class="ctrl-btn" id="btn-fs" title="Fullscreen (F)">⛶</button>
         </div>
@@ -956,8 +1003,14 @@ class HikvisionTimelinePanel extends HTMLElement {
   }
 }
 
-customElements.define('hikvision-timeline-panel', HikvisionTimelinePanel);
-customElements.define('hikvision-timeline-card', HikvisionTimelinePanel);
+class HikvisionTimelineCard extends HikvisionTimelinePanel {}
+
+if (!customElements.get('hikvision-timeline-panel')) {
+  customElements.define('hikvision-timeline-panel', HikvisionTimelinePanel);
+}
+if (!customElements.get('hikvision-timeline-card')) {
+  customElements.define('hikvision-timeline-card', HikvisionTimelineCard);
+}
 
 window.customCards = window.customCards || [];
 window.customCards.push({

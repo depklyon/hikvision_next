@@ -162,11 +162,17 @@ async def test_reconfiguration(hass: HomeAssistant, init_integration: MockConfig
     assert entry.data[CONF_VERIFY_SSL] is False
 
 @respx.mock
-async def test_reauth(hass, mock_isapi, mock_config_entry: MockConfigEntry):
-    """Test re-auth flow."""
+async def test_reauth(hass, mock_isapi):
+    """Test re-auth flow succeeds with matching unique_id."""
 
     respx.get(f"{TEST_HOST}/ISAPI/System/deviceInfo").respond(status_code=401)
 
+    mock_config_entry = MockConfigEntry(
+        domain=DOMAIN,
+        data=TEST_CONFIG,
+        unique_id="DS-2CD2386G2-IU00000000AAWRJ00000000",
+        version=3,
+    )
     mock_config_entry.add_to_hass(hass)
 
     await hass.config_entries.async_setup(mock_config_entry.entry_id)
@@ -191,6 +197,32 @@ async def test_reauth(hass, mock_isapi, mock_config_entry: MockConfigEntry):
     assert result["reason"] == "reauth_successful"
     assert mock_config_entry.data[CONF_USERNAME] == TEST_CONFIG[CONF_USERNAME]
     assert mock_config_entry.data[CONF_PASSWORD] == TEST_CONFIG[CONF_PASSWORD]
+
+
+@respx.mock
+async def test_reauth_unique_id_mismatch(hass, mock_isapi):
+    """Test re-auth flow aborts when serial number does not match."""
+    respx.get(f"{TEST_HOST}/ISAPI/System/deviceInfo").respond(status_code=401)
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data=TEST_CONFIG,
+        unique_id="DIFFERENT-SERIAL-NUMBER",
+        version=3,
+    )
+    entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    result = await entry.start_reauth_flow(hass)
+    mock_endpoint("System/deviceInfo", "ipc1")
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {**TEST_CONFIG},
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "unique_id_mismatch"
 
 
 @pytest.mark.parametrize("init_integration", ["DS-2CD2386G2-IU"], indirect=True)
